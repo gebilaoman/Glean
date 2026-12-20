@@ -3,6 +3,7 @@
  *
  * 两个形态：收起时只有一条药丸工具栏；点翻译/解释/AI 搜索后在下方展开结果区，
  * 多个模型并列成若干段，主模型默认展开、其余折叠。
+ * 「翻译」还多出内置的免 key 翻译列（微软 / 谷歌），紧跟主模型。
  *
  * 高度由前端量、Rust 摆位：内容一变就把实际高度报给 `set_panel_height`，
  * 由 Rust 按锚点重算位置（含贴边翻转），避免前端去猜屏幕边界。
@@ -135,12 +136,13 @@ export function Spotlight() {
       setModels(briefs);
       // 模型清单回来了，给每列登记本轮流 id；在那之前 onLlm 凭动作 id 放行。
       streamIds.current = Object.fromEntries(briefs.map((m) => [m.id, id]));
-      // 主模型默认展开；没有标主模型时展开第一个。
+      // 后端已经发了请求的列默认展开（主模型 + 内置翻译）；一列都没有时展开第一个。
+      const auto = briefs.filter((m) => m.auto).map((m) => m.id);
       const first = briefs.find((m) => m.primary) ?? briefs[0];
-      setExpanded(new Set(first ? [first.id] : []));
+      setExpanded(new Set(auto.length > 0 ? auto : first ? [first.id] : []));
     } catch (e) {
       if (currentActionId.current !== id) return;
-      setModels([{ id: '__error__', name: '出错了', primary: true }]);
+      setModels([{ id: '__error__', name: '出错了', primary: true, auto: false, builtin: false }]);
       setResults({ __error__: { text: String(e), status: 'error' } });
       setExpanded(new Set(['__error__']));
     }
@@ -346,9 +348,12 @@ export function Spotlight() {
                     <button
                       className="retry"
                       title={
-                        action === 'translate'
-                          ? '重新翻译：换个译法再抽一次'
-                          : '重新生成'
+                        // 内置翻译没有「换个译法」，就是重新请求一次
+                        m.builtin
+                          ? '重新请求'
+                          : action === 'translate'
+                            ? '重新翻译：换个译法再抽一次'
+                            : '重新生成'
                       }
                       onClick={(e) => {
                         e.stopPropagation();
@@ -356,7 +361,7 @@ export function Spotlight() {
                       }}
                     >
                       <Refresh />
-                      {action === 'translate' ? '重译' : '重试'}
+                      {action === 'translate' && !m.builtin ? '重译' : '重试'}
                     </button>
                   )}
                 </div>

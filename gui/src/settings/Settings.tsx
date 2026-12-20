@@ -6,7 +6,16 @@
 import { useEffect, useState } from 'react';
 
 import { applyTheme } from '../theme';
-import { api, type ActionKind, type AppConfig, type ModelConfig, type SystemInfo, type Thinking, type VoiceInfo } from '../api';
+import {
+  api,
+  type ActionKind,
+  type AppConfig,
+  type ModelConfig,
+  type SystemInfo,
+  type Thinking,
+  type Translator,
+  type VoiceInfo,
+} from '../api';
 import { Chevron, Spinner } from '../icons';
 import { PROVIDERS, inferProvider, type ProviderPreset } from '../providers';
 
@@ -49,6 +58,12 @@ const TOOLBAR_ACTIONS: { kind: ActionKind; label: string }[] = [
   { kind: 'copy', label: '复制' },
   { kind: 'speak', label: '朗读' },
   { kind: 'attune', label: '收藏到Attune' },
+];
+
+/** 内置的免 key 翻译引擎（与后端 TRANSLATORS 对应）。 */
+const BUILTIN_TRANSLATORS: { kind: Translator; label: string }[] = [
+  { kind: 'microsoft', label: '微软翻译' },
+  { kind: 'google', label: '谷歌翻译' },
 ];
 
 /** 思考强度选项。文案里写清各档的代价，免得用户要去翻文档。 */
@@ -334,6 +349,34 @@ export function Settings() {
           />
           <span>双击选词也触发</span>
         </label>
+      </section>
+
+      <section className="card">
+        <h2>内置免费翻译</h2>
+        <p className="hint">
+          不需要配置 key。点「翻译」时，结果区会多出勾选的列。开启后，划词文本会发送给对应的服务商。
+        </p>
+        <div className="action-toggles">
+          {BUILTIN_TRANSLATORS.map(({ kind, label }) => (
+            <label className="check" key={kind}>
+              <input
+                type="checkbox"
+                checked={config.builtin_translators.includes(kind)}
+                onChange={(e) =>
+                  patch({
+                    builtin_translators: e.target.checked
+                      ? [...config.builtin_translators, kind]
+                      : config.builtin_translators.filter((k) => k !== kind),
+                  })
+                }
+              />
+              <span>{label}</span>
+            </label>
+          ))}
+        </div>
+        <p className="hint">
+          谷歌在中国大陆需要代理（TUN 模式或系统代理）。连不上时，谷歌列要点一下才会发送。
+        </p>
       </section>
 
       <section className="card">

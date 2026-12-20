@@ -2,9 +2,14 @@
 //!
 //! 翻译 / 解释 / AI 搜索都走同一条通道：把缓存的划词文本发给配置里所有启用的模型，
 //! 并发流式返回，前端按 `model_id` 把分片归到对应的列做对比。
+//! 「翻译」还多出内置的免 key 翻译列（微软 / 谷歌，见 `glean_core::mt`）：
+//! 结果一次给全，走同一个 `llm` 事件通道。
 //! 复制和保存是纯本地操作，不联网。
 
-use glean_core::{ActionKind, ModelConfig, StreamEvent, config::system_prompt, stream_chat};
+use glean_core::{
+    ActionKind, LangCode, ModelConfig, StreamEvent, Translator, config::system_prompt,
+    config::TRANSLATORS, lang_code, stream_chat,
+};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use crate::config;
@@ -18,6 +23,10 @@ pub struct ModelBrief {
     pub id: String,
     pub name: String,
     pub primary: bool,
+    /// 后端已经替这一列发了请求；true 的列前端默认展开。
+    pub auto: bool,
+    /// 内置的免 key 翻译列，不是模型：按钮叫「重试」，正文由 `mt` 一次给全。
+    pub builtin: bool,
 }
 
 /// 流式事件，统一走 `llm` 这个 channel。
@@ -36,11 +45,72 @@ impl From<&ModelConfig> for ModelBrief {
             id: m.id.clone(),
             name: m.name.clone(),
             primary: m.primary,
+            auto: false,
+            builtin: false,
         }
     }
 }
 
-/// 发起一次多模型动作。立即返回参与的模型列表，正文通过 `llm` 事件流式推送。
+/// 排结果区的列：主模型 → 内置翻译 → 其余模型。
+///
+/// `builtin` 是出场的内置引擎，布尔值表示后端会不会马上替它发请求。
+/// 没有模型时，第一个内置翻译当主列。返回顺序就是前端的渲染顺序。
+fn compose_briefs(models: &[ModelConfig], builtin: &[(Translator, bool)]) -> Vec<ModelBrief> {
+    let mut llm: Vec<ModelBrief> = models
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let mut b = ModelBrief::from(m);
+            // 顺序即优先级：第一个是主模型，也是唯一马上请求的模型（其余惰性）
+            b.primary = i == 0;
+            b.auto = i == 0;
+            b
+        })
+        .collect();
+    let primary = if llm.is_empty() {
+        None
+    } else {
+        Some(llm.remove(0))
+    };
+
+    let mut briefs: Vec<ModelBrief> = primary.into_iter().collect();
+    for (i, (t, auto)) in builtin.iter().enumerate() {
+        briefs.push(ModelBrief {
+            id: t.model_id().into(),
+            name: t.name().into(),
+            primary: models.is_empty() && i == 0,
+            auto: *auto,
+            builtin: true,
+        });
+    }
+    briefs.extend(llm);
+    briefs
+}
+
+/// 一列都排不出来时，告诉用户去哪里开。
+fn nothing_to_run(action: ActionKind, target_lang: &str, builtin_enabled: bool) -> String {
+    match action {
+        ActionKind::Translate if !builtin_enabled => {
+            "没有启用任何模型，内置翻译也关着。请先到设置里配置。".into()
+        }
+        ActionKind::Translate => format!(
+            "内置翻译不认识译入语「{target_lang}」，也没有启用任何模型。\
+             请到设置里换一个译入语，或配置模型。"
+        ),
+        _ => format!(
+            "「{}」需要先在设置里配置模型。「翻译」不用配置，可以直接用。",
+            match action {
+                ActionKind::Explain => "解释",
+                ActionKind::Search => "AI 搜索",
+                _ => "这个动作",
+            }
+        ),
+    }
+}
+
+/// 发起一次多模型动作。立即返回结果区的列，正文通过 `llm` 事件推送。
+///
+/// 「翻译」比别的动作多出内置的免 key 翻译列（`glean_core::mt`），排在主模型后面。
 #[tauri::command]
 pub async fn run_action(
     app: AppHandle,
@@ -53,33 +123,61 @@ pub async fn run_action(
         return Err("没有可用的划词文本".into());
     }
 
-    let (models, target_lang) = {
+    let (models, target_lang, enabled) = {
         let cfg = state.config.read();
         (
             cfg.active_models().into_iter().cloned().collect::<Vec<_>>(),
             cfg.target_lang.clone(),
+            cfg.builtin_translators.clone(),
         )
     };
-    if models.is_empty() {
-        return Err("没有启用任何模型，请先到设置里配置".into());
+
+    // 内置翻译只参与「翻译」，也只认得别名表里的译入语。
+    // 冷却中的引擎不自动请求（auto = false），等用户点那一列再发。
+    let lang = if action == ActionKind::Translate {
+        lang_code(&target_lang)
+    } else {
+        None
+    };
+    let builtin: Vec<(Translator, bool)> = match lang {
+        Some(_) => {
+            let down = state.mt_down.lock();
+            TRANSLATORS
+                .iter()
+                .copied()
+                .filter(|t| enabled.contains(t))
+                .map(|t| (t, !down.is_down(t)))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+
+    let briefs = compose_briefs(&models, &builtin);
+    if briefs.is_empty() {
+        return Err(nothing_to_run(action, &target_lang, !enabled.is_empty()));
     }
 
-    // 顺序即优先级：第一个标成主模型，结果区默认展开它（见 active_models）。
-    let briefs: Vec<ModelBrief> = models
-        .iter()
-        .enumerate()
-        .map(|(i, m)| {
-            let mut b = ModelBrief::from(m);
-            b.primary = i == 0;
-            b
-        })
-        .collect();
-    let system = system_prompt(action, &target_lang);
-
-    // 惰性请求：只立刻发第一个（主模型）。
-    // 其余列等用户在结果区展开时由前端经 retry_model(retry=false) 补发，省 token。
-    if let Some(first) = models.into_iter().next() {
-        spawn_model_stream(&app, &state.http, first, system, text, request_id, false);
+    // 惰性请求：模型只立刻发第一个（主模型），其余列等用户在结果区展开时
+    // 由前端经 retry_model(retry=false) 补发，省 token。
+    // 内置翻译免费，自动请求的列现在就发。
+    if let Some(first) = models.first() {
+        let system = system_prompt(action, &target_lang);
+        spawn_model_stream(
+            &app,
+            &state.http,
+            first.clone(),
+            system,
+            text.clone(),
+            request_id.clone(),
+            false,
+        );
+    }
+    if let Some(code) = lang {
+        for (t, auto) in builtin {
+            if auto {
+                spawn_translator(&app, t, code, text.clone(), request_id.clone());
+            }
+        }
     }
 
     Ok(briefs)
@@ -121,10 +219,70 @@ fn spawn_model_stream(
     });
 }
 
-/// 单列请求。只发被点的那一列，其它列不动。两个用途：
+/// 把一次内置翻译丢到后台，结果走 `llm` 事件（见 `run_translator`）。
+fn spawn_translator(
+    app: &AppHandle,
+    t: Translator,
+    target: LangCode,
+    text: String,
+    request_id: String,
+) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // State 的借用带不进 spawn 出来的任务，拿 AppHandle 重新取。
+        let state = app.state::<AppState>();
+        let model_id = t.model_id();
+        run_translator(&state, t, target, &text, |kind, data| {
+            let _ = app.emit(
+                "llm",
+                LlmEvent {
+                    request_id: request_id.clone(),
+                    model_id: model_id.into(),
+                    kind,
+                    data,
+                },
+            );
+        })
+        .await;
+    });
+}
+
+/// 翻译一次，把结果交给 `sink`：成功是 `delta`（整段译文）加 `done`，失败是 `error`。
+/// 顺手维护冷却：联网失败就记上，冷却期内 `run_action` 不再自动请求这个引擎；
+/// 成功一次就清掉。
+async fn run_translator(
+    state: &AppState,
+    t: Translator,
+    target: LangCode,
+    text: &str,
+    mut sink: impl FnMut(&'static str, String),
+) {
+    let result = t.translate(&state.mt_http, text, target).await;
+    {
+        let mut down = state.mt_down.lock();
+        match &result {
+            Ok(_) => down.clear(t),
+            Err(e) => {
+                if let Some(how_long) = e.cooldown {
+                    down.mark_down(t, how_long);
+                }
+            }
+        }
+    }
+    match result {
+        Ok(text) => {
+            sink("delta", text);
+            sink("done", String::new());
+        }
+        Err(e) => sink("error", e.message),
+    }
+}
+
+/// 单列请求。只发被点的那一列，其它列不动。三个用途：
 /// - 结果区的「重译」按钮：`retry = true`，温度抬高重新抽一次；
 /// - 惰性展开的首次请求：`retry = false`（run_action 只发了主模型，
-///   其余列等用户展开才经这里补发，省 token）。
+///   其余列等用户展开才经这里补发，省 token）；
+/// - 内置翻译列（点开冷却中的那一列，或点「重试」）：重新请求一次。
 #[tauri::command]
 pub async fn retry_model(
     app: AppHandle,
@@ -138,6 +296,20 @@ pub async fn retry_model(
     if text.is_empty() {
         return Err("没有可用的划词文本".into());
     }
+
+    // 内置翻译列：用户点的，不看冷却。
+    if let Some(t) = Translator::from_model_id(&model_id) {
+        if action != ActionKind::Translate {
+            return Err("内置翻译只用于「翻译」".into());
+        }
+        let target_lang = state.config.read().target_lang.clone();
+        let Some(code) = lang_code(&target_lang) else {
+            return Err(format!("内置翻译不认识译入语「{target_lang}」"));
+        };
+        spawn_translator(&app, t, code, text, request_id);
+        return Ok(());
+    }
+
     let (model, target_lang) = {
         let cfg = state.config.read();
         let model = cfg
@@ -940,9 +1112,154 @@ fn attune_docs_root(vault: &std::path::Path) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_collected_block, find_note_by_title, next_sentence_seq, parse_voices,
-        sanitize_file_name, sanitize_folder_name, split_sentences_en, vault_from_attune_config,
+        append_collected_block, compose_briefs, find_note_by_title, next_sentence_seq,
+        nothing_to_run, parse_voices, run_translator, sanitize_file_name, sanitize_folder_name,
+        split_sentences_en, vault_from_attune_config, LlmEvent,
     };
+    use crate::state::AppState;
+    use glean_core::{ActionKind, AppConfig, ModelConfig, Translator, lang_code};
+    use std::time::Duration;
+
+    /// 前端按这个 JSON 形状排结果区的列、把事件归到各列。字段名变了要同步改 api.ts。
+    #[test]
+    fn serializes_to_the_frontend_contract() {
+        let b = compose_briefs(&[], &[(Translator::Microsoft, true)]).remove(0);
+        assert_eq!(
+            serde_json::to_value(&b).unwrap(),
+            serde_json::json!({
+                "id": "builtin:microsoft", "name": "微软翻译",
+                "primary": true, "auto": true, "builtin": true,
+            })
+        );
+        let e = LlmEvent {
+            request_id: "r1".into(),
+            model_id: "builtin:google".into(),
+            kind: "error",
+            data: "连不上".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            serde_json::json!({
+                "request_id": "r1", "model_id": "builtin:google", "kind": "error", "data": "连不上",
+            })
+        );
+    }
+
+    /// 连不上：发一个 `error`，原因是给用户看的话；这个引擎进入冷却，别的不受影响。
+    #[tokio::test]
+    async fn builtin_translation_failure_cools_the_engine_down() {
+        let mut state = AppState::new(AppConfig::default());
+        // 1 毫秒的总超时：请求必然失败，不依赖网络
+        state.mt_http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(1))
+            .build()
+            .unwrap();
+        let code = lang_code("中文").unwrap();
+        let mut events = Vec::new();
+        run_translator(&state, Translator::Google, code, "hi", |kind, data| {
+            events.push((kind, data.clone()))
+        })
+        .await;
+        assert_eq!(
+            events.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            vec!["error"],
+            "{events:?}"
+        );
+        assert!(events[0].1.starts_with("连不上谷歌翻译"), "{}", events[0].1);
+        assert!(state.mt_down.lock().is_down(Translator::Google));
+        assert!(!state.mt_down.lock().is_down(Translator::Microsoft));
+    }
+
+    /// 打真实接口，要联网才跑：
+    /// `cargo test -p glean-gui --lib -- --ignored real_endpoints --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn real_endpoints_deliver_delta_then_done() {
+        let state = AppState::new(AppConfig::default());
+        let code = lang_code("中文").unwrap();
+        for t in [Translator::Microsoft, Translator::Google] {
+            let mut events = Vec::new();
+            run_translator(&state, t, code, "The quick brown fox jumps over the lazy dog.", |kind, data| {
+                events.push((kind, data))
+            })
+            .await;
+            assert_eq!(
+                events.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+                vec!["delta", "done"],
+                "{:?} 的事件序列不对：{events:?}", t
+            );
+            assert!(events[0].1.contains("狐狸"), "{:?} 的译文不对：{}", t, events[0].1);
+            assert!(!state.mt_down.lock().is_down(t), "{:?} 成功后不该在冷却中", t);
+            println!("{:?}: {}", t, events[0].1);
+        }
+    }
+
+    fn model(id: &str, enabled: bool) -> ModelConfig {
+        ModelConfig {
+            id: id.into(),
+            name: id.into(),
+            endpoint: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            enabled,
+            primary: false,
+            thinking: Default::default(),
+        }
+    }
+
+    /// 结果区的列：主模型 → 内置翻译 → 其余模型。冷却中的引擎不自动请求。
+    #[test]
+    fn arranges_columns_with_builtin_translation_after_the_primary_model() {
+        let models = vec![model("a", true), model("b", true)];
+        let cols = compose_briefs(
+            &models,
+            &[(Translator::Microsoft, true), (Translator::Google, false)],
+        );
+        let ids: Vec<&str> = cols.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["a", "builtin:microsoft", "builtin:google", "b"]);
+        // 主模型仍是第一列，带「主」标记并马上请求
+        assert!(cols[0].primary && cols[0].auto && !cols[0].builtin);
+        // 内置翻译：微软马上请求；谷歌在冷却中，等用户点
+        assert!(cols[1].auto && cols[1].builtin && !cols[1].primary);
+        assert!(!cols[2].auto && cols[2].builtin);
+        // 其余模型是惰性列
+        assert!(!cols[3].auto && !cols[3].primary);
+    }
+
+    /// 没配模型：第一个内置翻译当主列，「翻译」照样开箱即用。
+    #[test]
+    fn builtin_translation_leads_when_no_model_is_enabled() {
+        let cols = compose_briefs(
+            &[],
+            &[(Translator::Microsoft, true), (Translator::Google, true)],
+        );
+        assert_eq!(cols.len(), 2);
+        assert!(cols[0].primary && cols[0].auto && cols[0].builtin);
+        assert!(cols[1].auto && !cols[1].primary);
+        // 内置翻译全关、也没有模型：一列都没有，由调用方报错
+        assert!(compose_briefs(&[], &[]).is_empty());
+    }
+
+    /// 只启用模型（或动作不是翻译）：排法和以前完全一样。
+    #[test]
+    fn model_only_layout_is_unchanged() {
+        let cols = compose_briefs(&[model("a", true), model("b", true)], &[]);
+        assert_eq!(cols.len(), 2);
+        assert!(cols[0].primary && cols[0].auto && !cols[0].builtin);
+        assert!(!cols[1].primary && !cols[1].auto);
+    }
+
+    /// 一列都没有时，话里要说清去哪里开。
+    #[test]
+    fn says_where_to_turn_things_on() {
+        let off = nothing_to_run(ActionKind::Translate, "中文", false);
+        assert!(off.contains("内置翻译也关着"), "{off}");
+        let unknown = nothing_to_run(ActionKind::Translate, "粤语", true);
+        assert!(unknown.contains("粤语"), "{unknown}");
+        let explain = nothing_to_run(ActionKind::Explain, "中文", true);
+        assert!(explain.contains("「解释」") && explain.contains("不用配置"), "{explain}");
+        assert!(nothing_to_run(ActionKind::Search, "中文", true).contains("「AI 搜索」"));
+    }
 
     /// 名字可含空格与括号，切分点靠 locale 记号；乱行直接跳过。
     #[test]

@@ -3,7 +3,7 @@
 
 use std::process::Child;
 
-use glean_core::AppConfig;
+use glean_core::{AppConfig, Cooldown};
 use parking_lot::{Mutex, RwLock};
 
 use crate::panel::PanelGeometry;
@@ -15,6 +15,11 @@ pub struct AppState {
     pub geometry: PanelGeometry,
     /// 复用连接，避免每次动作都重新握手。
     pub http: reqwest::Client,
+    /// 内置翻译专用的 client：连接超时比 `http` 短得多。
+    /// 谷歌在不通的网络下会一直连不上，等 180 秒会把那一列拖死。
+    pub mt_http: reqwest::Client,
+    /// 内置翻译里正在冷却的引擎（上次联网失败的那个）。
+    pub mt_down: Mutex<Cooldown>,
     /// 正在进行的朗读（`say` 子进程）。None = 没在念。
     pub speech: Mutex<Speech>,
 }
@@ -46,6 +51,12 @@ impl AppState {
                 .timeout(std::time::Duration::from_secs(180))
                 .build()
                 .expect("构建 HTTP client 失败"),
+            mt_http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(4))
+                .timeout(std::time::Duration::from_secs(20))
+                .build()
+                .expect("构建 HTTP client 失败"),
+            mt_down: Mutex::new(Cooldown::default()),
             speech: Mutex::new(Speech::default()),
         }
     }

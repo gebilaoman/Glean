@@ -33,8 +33,10 @@ fn open_db() -> Result<rusqlite::Connection, String> {
 fn to_openai_endpoint(base: &str) -> String {
     let base = base.trim().trim_end_matches('/');
     if base.contains("open.bigmodel.cn") {
-        // 智谱：Anthropic 走 /api/anthropic，OpenAI 走 /api/paas/v4
-        return "https://open.bigmodel.cn/api/paas/v4".to_string();
+        // 智谱：cc-switch 里存的 /api/anthropic 是套餐端点（Claude Code 扣 GLM Coding Plan
+        // 额度），OpenAI 协议的对应地址是 /api/coding/paas/v4。别换到标准端点 /api/paas/v4：
+        // 那边只扣账户余额/普通资源包，套餐 key 打过去会 429 + code 1113（余额不足或无可用资源包）。
+        return "https://open.bigmodel.cn/api/coding/paas/v4".to_string();
     }
     let stripped = base.strip_suffix("/anthropic").unwrap_or(base);
     if stripped.ends_with("/v1") {
@@ -132,7 +134,7 @@ mod tests {
     fn maps_known_and_generic_endpoints() {
         assert_eq!(
             to_openai_endpoint("https://open.bigmodel.cn/api/anthropic"),
-            "https://open.bigmodel.cn/api/paas/v4"
+            "https://open.bigmodel.cn/api/coding/paas/v4"
         );
         assert_eq!(
             to_openai_endpoint("https://api.deepseek.com/anthropic"),

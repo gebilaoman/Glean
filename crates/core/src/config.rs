@@ -32,6 +32,17 @@ impl Thinking {
     }
 }
 
+/// 内置的免 key 翻译引擎（传统机器翻译，不是大模型）。请求实现在 `mt`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Translator {
+    Microsoft,
+    Google,
+}
+
+/// 内置引擎的固定顺序，结果区按它排列。
+pub const TRANSLATORS: [Translator; 2] = [Translator::Microsoft, Translator::Google];
+
 /// 一个可调用的模型端点。多模型对比就是把同一段文本并发发给列表里的每一项。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelConfig {
@@ -101,6 +112,10 @@ pub struct AppConfig {
     /// 老配置没有该字段时缺省全开。
     #[serde(default = "default_actions")]
     pub actions: Vec<ActionKind>,
+    /// 点「翻译」时参与对比的内置免 key 引擎。只当开关集合用，顺序见 `TRANSLATORS`；
+    /// 老配置没有该字段时两项都开。
+    #[serde(default = "default_translators")]
+    pub builtin_translators: Vec<Translator>,
     /// 外观主题：auto（跟随系统）/ light / dark。空值视为 auto。
     #[serde(default)]
     pub theme: String,
@@ -155,6 +170,10 @@ fn default_actions() -> Vec<ActionKind> {
     CANONICAL_ACTIONS.to_vec()
 }
 
+fn default_translators() -> Vec<Translator> {
+    TRANSLATORS.to_vec()
+}
+
 fn default_target_lang() -> String {
     "中文".to_string()
 }
@@ -186,6 +205,7 @@ impl Default for AppConfig {
             settle_ms: default_settle_ms(),
             double_click_trigger: true,
             actions: default_actions(),
+            builtin_translators: default_translators(),
             theme: "auto".to_string(),
             accent: "blue".to_string(),
             tts_voice: String::new(),
@@ -313,5 +333,19 @@ mod tests {
         ];
         let ids: Vec<&str> = cfg.active_models().iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["b", "c"]);
+    }
+
+    /// 内置翻译是这个版本才加的字段。老配置里没有它，必须缺省为两项都开，
+    /// 而不是解析失败（失败会让 load() 整份回落默认配置）。
+    #[test]
+    fn old_config_gets_both_builtin_translators() {
+        let raw = r#"{"models": [], "actions": ["translate"]}"#;
+        let cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.builtin_translators, TRANSLATORS);
+        // 用户只留谷歌：序列化再读回来，关掉的不被补回
+        let mut cfg = cfg;
+        cfg.builtin_translators = vec![Translator::Google];
+        let again: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(again.builtin_translators, vec![Translator::Google]);
     }
 }

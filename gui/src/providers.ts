@@ -18,6 +18,9 @@ export interface ProviderPreset {
 }
 
 export const PROVIDERS: ProviderPreset[] = [
+  // 智谱要分两个预设：同一个域名下有两条计费通道，用哪把 key 决定走哪条。
+  // Coding Plan 套餐 key 打标准端点会 429 + code 1113（余额不足或无可用资源包），
+  // 必须走套餐端点；标准 key 走原来的 zhipu。
   {
     id: 'zhipu',
     label: '智谱 GLM',
@@ -25,6 +28,15 @@ export const PROVIDERS: ProviderPreset[] = [
     models: ['glm-5.3', 'glm-5.1', 'glm-4.7'],
     needsKey: true,
     // GLM-5.3 起始终思考且默认最高档（最慢），低档快很多
+    thinking: 'low',
+  },
+  {
+    id: 'zhipu-coding',
+    label: '智谱 GLM（Coding 套餐）',
+    endpoint: 'https://open.bigmodel.cn/api/coding/paas/v4',
+    // 套餐官方支持的三个模型；flash 排第一当默认——划词是小任务，套餐积分按模型扣
+    models: ['glm-5.3-flash', 'glm-5.3', 'glm-5.4'],
+    needsKey: true,
     thinking: 'low',
   },
   {

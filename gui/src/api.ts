@@ -7,6 +7,9 @@ export type ActionKind = 'translate' | 'explain' | 'search' | 'copy' | 'speak' |
 /** 思考强度。auto = 不发任何思考参数（兼容性最好）。 */
 export type Thinking = 'auto' | 'off' | 'low' | 'high' | 'max';
 
+/** 内置的免 key 翻译引擎（结果区里不是模型的列）。 */
+export type Translator = 'microsoft' | 'google';
+
 export interface ModelConfig {
   id: string;
   name: string;
@@ -26,6 +29,8 @@ export interface AppConfig {
   double_click_trigger: boolean;
   /** 工具栏上显示哪些动作（开关集合，渲染顺序固定）。 */
   actions: ActionKind[];
+  /** 点「翻译」时参与对比的内置免 key 引擎（开关集合，顺序由后端定）。 */
+  builtin_translators: Translator[];
   /** 外观主题：auto（跟随系统）/ light / dark。 */
   theme: string;
   /** 点缀色预设。 */
@@ -54,6 +59,10 @@ export interface ModelBrief {
   id: string;
   name: string;
   primary: boolean;
+  /** 后端已经替这一列发了请求；true 的列默认展开。 */
+  auto: boolean;
+  /** 内置的免 key 翻译列，不是模型：按钮叫「重试」，正文一次给全。 */
+  builtin: boolean;
 }
 
 /** `llm` 事件：多模型并发时按 model_id 归列，request_id 用来作废过期请求。 */
