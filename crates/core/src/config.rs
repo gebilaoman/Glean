@@ -50,8 +50,14 @@ pub struct ModelConfig {
     pub id: String,
     /// 展示名，如「本地 Qwen3」。
     pub name: String,
-    /// OpenAI 兼容服务的根地址，不带 `/chat/completions`，如 `http://localhost:8080/v1`。
+    /// 自定义服务商的 OpenAI 兼容根地址，不带 `/chat/completions`，如 `http://localhost:8080/v1`。
+    /// 内置提供商留空：地址归应用所有，用的时候按 `provider` 查（见 `endpoint()`）。
     pub endpoint: String,
+    /// 内置提供商的 id（见 `providers::PROVIDERS`）。None = 自定义服务商，地址由用户填。
+    /// 内置提供商的地址不存配置里：应用更新了地址，用户更新应用就自动跟上。
+    /// 老配置没有这个字段，`migrate()` 会按 `endpoint` 认一次。
+    #[serde(default)]
+    pub provider: Option<String>,
     /// 模型名，如 `qwen3-32b`。
     pub model: String,
     /// 本地服务通常不需要；留空则不发 Authorization 头。
@@ -67,6 +73,13 @@ pub struct ModelConfig {
     /// 思考强度。老配置里没有这个字段，缺省为 `Auto`（什么都不发）。
     #[serde(default)]
     pub thinking: Thinking,
+}
+
+impl ModelConfig {
+    /// 实际该用的端点：内置提供商用应用内置表里的地址，自定义用用户填的。
+    pub fn endpoint(&self) -> &str {
+        crate::providers::resolve_endpoint(self.provider.as_deref(), &self.endpoint)
+    }
 }
 
 fn default_true() -> bool {
@@ -189,11 +202,12 @@ fn default_settle_ms() -> u64 {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            // 默认指向本地 llama.cpp / Ollama 的 OpenAI 兼容端口，开箱即用。
+            // 默认指向本地 Ollama（内置提供商，地址由应用维护），开箱即用。
             models: vec![ModelConfig {
                 id: "local".to_string(),
                 name: "本地模型".to_string(),
-                endpoint: "http://localhost:11434/v1".to_string(),
+                endpoint: String::new(),
+                provider: Some("ollama".to_string()),
                 model: "qwen3:8b".to_string(),
                 api_key: String::new(),
                 enabled: true,
@@ -219,16 +233,52 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// 老配置升级：把它没见过的新动作补进 `actions`。返回是否有改动（调用方据此回写）。
+    /// 老配置升级：把它没见过的新动作补进 `actions`，给模型认出提供商（见
+    /// `classify_models`）。返回是否有改动（调用方据此回写）。
     pub fn migrate(&mut self) -> bool {
-        if self.actions_rev >= ACTIONS_REV {
-            return false;
+        let mut changed = false;
+        if self.actions_rev < ACTIONS_REV {
+            if self.actions_rev < 1 && !self.actions.contains(&ActionKind::Copy) {
+                self.actions.push(ActionKind::Copy);
+            }
+            self.actions_rev = ACTIONS_REV;
+            changed = true;
         }
-        if self.actions_rev < 1 && !self.actions.contains(&ActionKind::Copy) {
-            self.actions.push(ActionKind::Copy);
+        let classified = self.classify_models();
+        changed || classified
+    }
+
+    /// 给每个模型认提供商。地址和某个内置提供商一样的，归到它名下，并把地址从配置里
+    /// 清掉（以后由应用维护）；别的算自定义，地址归用户。
+    ///
+    /// 每次启动都跑，不用版本号：结果是幂等的，用户之后也不会把内置提供商改回
+    /// 「地址一模一样的自定义」。返回是否有改动。
+    pub fn classify_models(&mut self) -> bool {
+        let mut changed = false;
+        for m in &mut self.models {
+            match m.provider.as_deref() {
+                // 内置提供商：配置里不该留地址
+                Some(id) if crate::providers::provider(id).is_some() => {
+                    if !m.endpoint.is_empty() {
+                        m.endpoint.clear();
+                        changed = true;
+                    }
+                }
+                // 认不得的 id（比如换了旧版本的应用）：当自定义处理，地址让用户补
+                Some(_) => {
+                    m.provider = None;
+                    changed = true;
+                }
+                None => {
+                    if let Some(p) = crate::providers::provider_for_endpoint(&m.endpoint) {
+                        m.provider = Some(p.id.to_string());
+                        m.endpoint.clear();
+                        changed = true;
+                    }
+                }
+            }
         }
-        self.actions_rev = ACTIONS_REV;
-        true
+        changed
     }
 
     /// 参与对比的模型，按配置顺序返回——顺序即优先级，
@@ -347,5 +397,105 @@ mod tests {
         cfg.builtin_translators = vec![Translator::Google];
         let again: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert_eq!(again.builtin_translators, vec![Translator::Google]);
+    }
+
+    /// 老配置里的模型只存了地址。地址和某个内置提供商一样的，启动时归到它名下，
+    /// 地址从配置里清掉（以后由应用维护）。只认一次，之后不会再改。
+    #[test]
+    fn old_model_with_a_builtin_endpoint_is_claimed_by_its_provider() {
+        let raw = r#"{"models": [
+            {"id": "z", "name": "Zhipu", "endpoint": "https://open.bigmodel.cn/api/paas/v4/",
+             "model": "glm-5.3-flash", "api_key": "k", "enabled": true, "primary": false, "thinking": "auto"}
+        ], "actions_rev": 1}"#;
+        let mut cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        assert!(cfg.migrate());
+        let m = &cfg.models[0];
+        assert_eq!(m.provider.as_deref(), Some("zhipu"));
+        assert_eq!(m.endpoint, "", "内置提供商的地址不该留在配置里");
+        assert_eq!(m.endpoint(), "https://open.bigmodel.cn/api/paas/v4");
+        // 再跑一次不会再改
+        assert!(!cfg.migrate());
+    }
+
+    /// 地址不是任何内置提供商的：算自定义，地址归用户，原样保留。
+    #[test]
+    fn custom_endpoint_stays_with_the_user() {
+        let raw = r#"{"models": [
+            {"id": "c", "name": "Mine", "endpoint": "http://localhost:1234/v1",
+             "model": "m", "api_key": "", "enabled": true, "primary": false, "thinking": "auto"}
+        ], "actions_rev": 1}"#;
+        let mut cfg: AppConfig = serde_json::from_str(raw).unwrap();
+        assert!(!cfg.migrate());
+        assert_eq!(cfg.models[0].provider, None);
+        assert_eq!(cfg.models[0].endpoint, "http://localhost:1234/v1");
+        assert_eq!(cfg.models[0].endpoint(), "http://localhost:1234/v1");
+    }
+
+    /// 这么做的根本目的：应用改了内置提供商的地址，用户更新应用后就用新地址，
+    /// 配置文件一个字都不用动。配置里残留的旧地址不参与。
+    #[test]
+    fn builtin_endpoint_follows_the_app_not_the_config() {
+        let mut cfg = AppConfig::default();
+        cfg.models[0].provider = Some("zhipu-coding".into());
+        cfg.models[0].endpoint = "https://stale.example/v1".into();
+        assert!(cfg.migrate(), "残留的地址要被清掉");
+        assert_eq!(cfg.models[0].endpoint, "");
+        assert_eq!(
+            cfg.models[0].endpoint(),
+            crate::providers::provider("zhipu-coding").unwrap().endpoint
+        );
+    }
+
+    /// 认不得的提供商 id（比如换了旧版本的应用）：当自定义处理，
+    /// 不能让整份配置解析失败。
+    #[test]
+    fn unknown_provider_id_falls_back_to_custom() {
+        let mut cfg = AppConfig::default();
+        cfg.models[0].provider = Some("gone-provider".into());
+        assert!(cfg.migrate());
+        assert_eq!(cfg.models[0].provider, None);
+        assert!(!cfg.migrate());
+    }
+
+    /// 以前写进配置的地址和现在表里的逐字相同，老用户的卡片才会被认领。
+    /// 改表里的地址没问题（认领后用户自动跟上）；但别改了地址又指望老配置还能对上。
+    #[test]
+    fn builtin_table_matches_the_endpoints_older_versions_wrote() {
+        for (endpoint, id) in [
+            ("https://open.bigmodel.cn/api/paas/v4", "zhipu"),
+            ("https://open.bigmodel.cn/api/coding/paas/v4", "zhipu-coding"),
+            ("https://api.deepseek.com/v1", "deepseek"),
+            ("https://api.minimaxi.com/v1", "minimax"),
+            ("https://api.moonshot.cn/v1", "moonshot"),
+            ("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen"),
+            ("http://localhost:11434/v1", "ollama"),
+            ("http://localhost:8080/v1", "llamacpp"),
+        ] {
+            assert_eq!(crate::providers::provider_for_endpoint(endpoint).map(|p| p.id), Some(id), "{endpoint}");
+        }
+    }
+
+    /// 拿一份真实配置的副本试跑迁移，不写回。改配置结构前先用它看老配置会变成什么样：
+    /// `GLEAN_DRY_RUN_CONFIG=/path/to/copy.json cargo test -p glean-core --lib -- --ignored dry_run --nocapture`
+    #[test]
+    #[ignore]
+    fn dry_run_migration_on_a_real_config() {
+        let Ok(path) = std::env::var("GLEAN_DRY_RUN_CONFIG") else {
+            return;
+        };
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let mut cfg: AppConfig = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("这份配置解析失败，load() 会整份回落默认值：{e}"));
+        let changed = cfg.migrate();
+        println!("迁移{}改动", if changed { "有" } else { "没有" });
+        for m in &cfg.models {
+            println!(
+                "  「{}」 provider={:?} 配置里的地址={:?} → 实际用 {}",
+                m.name,
+                m.provider,
+                m.endpoint,
+                m.endpoint()
+            );
+        }
     }
 }

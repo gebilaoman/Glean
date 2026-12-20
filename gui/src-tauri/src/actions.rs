@@ -7,8 +7,11 @@
 //! 复制和保存是纯本地操作，不联网。
 
 use glean_core::{
-    ActionKind, LangCode, ModelConfig, StreamEvent, Translator, config::system_prompt,
-    config::TRANSLATORS, lang_code, stream_chat,
+    ActionKind, LangCode, ModelConfig, Provider, StreamEvent, Translator,
+    config::{TRANSLATORS, system_prompt},
+    lang_code,
+    providers::PROVIDERS,
+    resolve_endpoint, stream_chat,
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -327,13 +330,16 @@ pub async fn retry_model(
 
 /// 从 OpenAI 兼容端点拉模型清单（GET /models）。
 /// 设置页的模型下拉用；拉不到（厂商没实现/网络/没填 key）前端回落预设清单。
+/// 内置提供商按 id 查地址，自定义的用用户填的 `endpoint`。
 #[tauri::command]
 pub async fn fetch_models(
     state: State<'_, AppState>,
+    provider: Option<String>,
     endpoint: String,
     api_key: String,
 ) -> Result<Vec<String>, String> {
-    let url = format!("{}/models", endpoint.trim_end_matches('/'));
+    let base = resolve_endpoint(provider.as_deref(), &endpoint);
+    let url = format!("{}/models", base.trim_end_matches('/'));
     let mut req = state.http.get(&url);
     if !api_key.trim().is_empty() {
         req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
@@ -362,6 +368,12 @@ pub async fn fetch_models(
         return Err("返回里没有模型".into());
     }
     Ok(ids)
+}
+
+/// 内置的模型提供商表。设置页的下拉用；地址归应用所有，不进用户的配置。
+#[tauri::command]
+pub fn list_providers() -> Vec<Provider> {
+    PROVIDERS.to_vec()
 }
 
 /// 当前缓存的划词文本（前端刷新/重挂载时用）。
@@ -1199,6 +1211,7 @@ mod tests {
             id: id.into(),
             name: id.into(),
             endpoint: String::new(),
+            provider: None,
             model: String::new(),
             api_key: String::new(),
             enabled,

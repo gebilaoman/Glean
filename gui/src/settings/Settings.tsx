@@ -11,13 +11,14 @@ import {
   type ActionKind,
   type AppConfig,
   type ModelConfig,
+  type ProviderInfo,
   type SystemInfo,
   type Thinking,
   type Translator,
   type VoiceInfo,
 } from '../api';
 import { Chevron, Spinner } from '../icons';
-import { PROVIDERS, inferProvider, type ProviderPreset } from '../providers';
+import { CUSTOM, providerOf } from '../providers';
 
 /** 工具栏动作的固定渲染顺序与文案（与后端 CANONICAL_ACTIONS 对应）。 */
 /** say 的默认语速（约 175 字/分）。滑杆 0 居中 = 跟随默认。 */
@@ -78,7 +79,9 @@ const THINKING_OPTIONS: { value: Thinking; label: string }[] = [
 const blankModel = (): ModelConfig => ({
   id: crypto.randomUUID().slice(0, 8),
   name: '新模型',
-  endpoint: 'http://localhost:11434/v1',
+  // 默认是内置的 Ollama：地址由应用维护，这里不填
+  endpoint: '',
+  provider: 'ollama',
   model: '',
   api_key: '',
   enabled: true,
@@ -88,6 +91,8 @@ const blankModel = (): ModelConfig => ({
 
 export function Settings() {
   const [config, setConfig] = useState<AppConfig | null>(null);
+  /** 内置的模型提供商表（在 Rust，启动时读一次） */
+  const [providers, setProviders] = useState<ProviderInfo[]>([]);
   const [trusted, setTrusted] = useState(true);
   const [version, setVersion] = useState('');
   const [sys, setSys] = useState<SystemInfo | null>(null);
@@ -137,8 +142,10 @@ export function Settings() {
   const shortHome = (p: string) => p.replace(/^\/Users\/[^/]+/, '~');
 
   useEffect(() => {
-    api.getConfig()
-      .then((c) => {
+    // 配置和提供商表一起到齐再渲染：每张模型卡的提供商要靠这张表认
+    Promise.all([api.getConfig(), api.listProviders()])
+      .then(([c, list]) => {
+        setProviders(list);
         setConfig(c);
         refreshVault(c.attune_vault || ''); // 展示当前保存值对应的生效目录
       })
@@ -175,11 +182,17 @@ export function Settings() {
   };
 
   /** 从服务拉真实模型清单，填进对应模型卡的候选。拉不到就静默保持预设。 */
-  const refreshModels = async (endpoint: string, apiKey: string, modelId: string) => {
-    if (!endpoint.trim()) return;
+  const refreshModels = async (
+    provider: string | null,
+    endpoint: string,
+    apiKey: string,
+    modelId: string,
+  ) => {
+    // 内置提供商的地址在应用里；自定义的没填地址就没什么可拉的
+    if (!provider && !endpoint.trim()) return;
     setRefreshing((prev) => ({ ...prev, [modelId]: true }));
     try {
-      const list = await api.fetchModels(endpoint, apiKey);
+      const list = await api.fetchModels(provider, endpoint, apiKey);
       setModelOptions((prev) => ({ ...prev, [modelId]: list }));
     } catch {
       // 留着预设清单
@@ -188,20 +201,28 @@ export function Settings() {
     }
   };
 
-  /** 选定提供商：端点 / 默认模型 / 思考建议一次填好；有 Key（或本地服务）就直接拉真实清单。 */
-  const applyProvider = (idx: number, preset: ProviderPreset) => {
+  /**
+   * 选定内置提供商：只记它的 id，地址由应用维护；默认模型和思考建议一次填好。
+   * 有 Key（或本地服务）就直接拉真实清单。
+   */
+  const applyProvider = (idx: number, preset: ProviderInfo) => {
     const m = config.models[idx];
     const p: Partial<ModelConfig> = {
-      endpoint: preset.endpoint,
+      provider: preset.id,
+      endpoint: '',
       model: preset.models[0] ?? '',
     };
     if (preset.thinking) p.thinking = preset.thinking;
     patchModel(idx, p);
     setModelOptions((prev) => ({ ...prev, [m.id]: preset.models }));
     if (m.api_key.trim() || !preset.needsKey) {
-      refreshModels(preset.endpoint, m.api_key, m.id);
+      refreshModels(preset.id, '', m.api_key, m.id);
     }
   };
+
+  /** 选「自定义」：地址归用户自己填，内置提供商给的默认模型也清掉。 */
+  const applyCustom = (idx: number) =>
+    patchModel(idx, { provider: null, endpoint: '', model: '' });
 
   /** 上/下移模型：顺序即优先级，第一个启用的模型默认展开。 */
   const moveModel = (idx: number, dir: -1 | 1) => {
@@ -453,6 +474,7 @@ export function Settings() {
         </div>
         <p className="hint">
           选提供商 → 贴 API Key → 下拉选模型即可；「自定义」才需要手填端点。
+          内置提供商的接口地址由应用维护，更新应用会自动更正。
           启用多个即可并排对比；列表顺序就是结果区顺序，第一个启用的默认展开，用卡片上的
           ↑↓ 调整。
           <br />
@@ -464,7 +486,7 @@ export function Settings() {
           <div className="candidates">
             <div className="candidates-head">
               <span>
-                cc-switch 里的供应商（端点已按 OpenAI 协议换算过，加进来后核对一下模型名）
+                cc-switch 里的供应商（加进来后核对一下模型和 key；认得出内置提供商的，地址由应用维护）
               </span>
               <button onClick={() => setCandidates(null)}>收起</button>
             </div>
@@ -473,7 +495,7 @@ export function Settings() {
               return (
                 <div className="candidate" key={c.id}>
                   <span className="cand-name">{c.name}</span>
-                  <span className="cand-meta">{c.endpoint}</span>
+                  <span className="cand-meta">{c.endpoint || providerOf(c, providers)?.label}</span>
                   <span className="cand-meta">{c.model || '（未填模型名）'}</span>
                   <button disabled={added} onClick={() => adoptCandidate(c)}>
                     {added ? '已添加' : '添加'}
@@ -524,24 +546,31 @@ export function Settings() {
             </div>
             <div className="model-grid">
               <select
-                value={inferProvider(m.endpoint).id}
+                value={providerOf(m, providers)?.id ?? CUSTOM}
                 onChange={(e) => {
-                  const preset = PROVIDERS.find((p) => p.id === e.target.value);
+                  if (e.target.value === CUSTOM) {
+                    applyCustom(i);
+                    return;
+                  }
+                  const preset = providers.find((p) => p.id === e.target.value);
                   if (preset) applyProvider(i, preset);
                 }}
               >
-                {PROVIDERS.map((p) => (
+                {providers.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.label}
                   </option>
                 ))}
+                <option value={CUSTOM}>自定义</option>
               </select>
               <input
                 type="password"
                 value={m.api_key}
                 onChange={(e) => patchModel(i, { api_key: e.target.value })}
                 placeholder={
-                  inferProvider(m.endpoint).needsKey ? 'API Key' : 'API Key（本地可留空）'
+                  providerOf(m, providers)?.needsKey === false
+                    ? 'API Key（本地可留空）'
+                    : 'API Key'
                 }
               />
               <div className="model-pick">
@@ -552,7 +581,7 @@ export function Settings() {
                   placeholder="模型名（下拉选择或手填）"
                 />
                 <datalist id={`model-opts-${m.id}`}>
-                  {(modelOptions[m.id] ?? inferProvider(m.endpoint).models).map((name) => (
+                  {(modelOptions[m.id] ?? providerOf(m, providers)?.models ?? []).map((name) => (
                     <option key={name} value={name} />
                   ))}
                 </datalist>
@@ -560,7 +589,7 @@ export function Settings() {
                   className="refresh"
                   title="从服务拉取模型列表"
                   disabled={refreshing[m.id]}
-                  onClick={() => refreshModels(m.endpoint, m.api_key, m.id)}
+                  onClick={() => refreshModels(m.provider ?? null, m.endpoint, m.api_key, m.id)}
                 >
                   {refreshing[m.id] ? <Spinner size={12} /> : '刷新'}
                 </button>
@@ -576,7 +605,8 @@ export function Settings() {
                 ))}
               </select>
             </div>
-            {inferProvider(m.endpoint).id === 'custom' && (
+            {/* 只有自定义服务商才让用户填地址；内置提供商的地址归应用 */}
+            {!providerOf(m, providers) && (
               <input
                 className="endpoint"
                 value={m.endpoint}

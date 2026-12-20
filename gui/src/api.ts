@@ -13,12 +13,29 @@ export type Translator = 'microsoft' | 'google';
 export interface ModelConfig {
   id: string;
   name: string;
+  /** 自定义服务商的端点。内置提供商留空：地址归应用所有，不进配置。 */
   endpoint: string;
+  /** 内置提供商的 id；null = 自定义服务商，地址由用户填。 */
+  provider: string | null;
   model: string;
   api_key: string;
   enabled: boolean;
   primary: boolean;
   thinking: Thinking;
+}
+
+/** 内置的模型提供商。表在 Rust（全应用只有一份），设置页通过 `api.listProviders()` 读。 */
+export interface ProviderInfo {
+  id: string;
+  label: string;
+  /** OpenAI 兼容端点，填到 /v1（或等价路径）为止 */
+  endpoint: string;
+  /** 兜底模型清单（拉不到 /models 时用） */
+  models: string[];
+  /** 是否需要 API Key（本地推理服务不需要） */
+  needsKey: boolean;
+  /** 建议的思考档位 */
+  thinking?: Thinking;
 }
 
 export interface AppConfig {
@@ -103,9 +120,14 @@ export const api = {
   pickAttuneVault: () => invoke<string | null>('pick_attune_vault'),
   /** 收藏文件夹里的文档标题（按最近修改排序），供收藏选择器列出。 */
   listAttuneDocs: () => invoke<string[]>('list_attune_docs'),
-  /** 从端点拉模型清单（GET /models），失败时前端回落预设。 */
-  fetchModels: (endpoint: string, apiKey: string) =>
-    invoke<string[]>('fetch_models', { endpoint, apiKey }),
+  /** 内置的模型提供商表，设置页的下拉用。 */
+  listProviders: () => invoke<ProviderInfo[]>('list_providers'),
+  /**
+   * 从服务拉模型清单（GET /models），失败时前端回落预设。
+   * 内置提供商按 id 查地址；自定义的用填的端点。
+   */
+  fetchModels: (provider: string | null, endpoint: string, apiKey: string) =>
+    invoke<string[]>('fetch_models', { provider, endpoint, apiKey }),
   /** 系统已装的音色列表，设置页候选用。 */
   listVoices: () => invoke<VoiceInfo[]>('list_voices'),
   /** 用表单里未保存的音色/语速念一句样例。 */

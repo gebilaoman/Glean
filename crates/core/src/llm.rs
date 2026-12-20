@@ -55,6 +55,27 @@ fn build_body(model: &ModelConfig, system: &str, user: &str, retry: bool) -> ser
     body
 }
 
+/// 服务端报错时给用户看的话：状态码加原文（截断），认得出原因的再补一行提示，
+/// 说明去哪里修。原文照留，方便排查。
+fn explain(model: &ModelConfig, status: reqwest::StatusCode, detail: &str) -> String {
+    let preview: String = detail.chars().take(300).collect();
+    let hint = match (model.provider.as_deref(), status.as_u16()) {
+        // 套餐 key 打标准端点就是这个错；余额真用完了也报它，所以两种可能都说
+        (Some("zhipu"), 429) if detail.contains("1113") => {
+            "提示：账户余额可能用完了。如果这把 key 是 GLM Coding Plan 的，\
+             请到设置里把提供商换成「智谱 GLM（Coding 套餐）」。"
+        }
+        (_, 401 | 403) => "提示：到设置里检查这个模型的 API Key。",
+        (_, 404) => "提示：模型名可能不对，到设置里重新选模型。",
+        _ => "",
+    };
+    if hint.is_empty() {
+        format!("{status}：{preview}")
+    } else {
+        format!("{status}：{preview}\n{hint}")
+    }
+}
+
 /// 发一次流式请求，每拿到一段增量就回调一次 `on_event`。
 ///
 /// 函数自身不返回错误：失败也走 `StreamEvent::Error` 回调，这样多模型并发时
@@ -69,10 +90,8 @@ pub async fn stream_chat<F>(
 ) where
     F: FnMut(StreamEvent) + Send,
 {
-    let url = format!(
-        "{}/chat/completions",
-        model.endpoint.trim_end_matches('/')
-    );
+    // 内置提供商的端点在应用内置的表里，配置里只有自定义服务商才存地址
+    let url = format!("{}/chat/completions", model.endpoint().trim_end_matches('/'));
     let body = build_body(model, system, user, retry);
 
     let mut req = client.post(&url).json(&body);
@@ -91,8 +110,7 @@ pub async fn stream_chat<F>(
     if !resp.status().is_success() {
         let status = resp.status();
         let detail = resp.text().await.unwrap_or_default();
-        let detail: String = detail.chars().take(300).collect();
-        on_event(StreamEvent::Error(format!("{status}：{detail}")));
+        on_event(StreamEvent::Error(explain(model, status, &detail)));
         return;
     }
 
@@ -154,20 +172,99 @@ pub async fn stream_chat<F>(
 
 #[cfg(test)]
 mod tests {
-    use super::build_body;
+    use super::{StreamEvent, build_body, explain, stream_chat};
     use crate::config::{ModelConfig, Thinking};
+    use reqwest::StatusCode;
 
     fn model(thinking: Thinking) -> ModelConfig {
         ModelConfig {
             id: "m".into(),
             name: "m".into(),
             endpoint: "https://open.bigmodel.cn/api/paas/v4".into(),
+            provider: None,
             model: "glm-5.3".into(),
             api_key: String::new(),
             enabled: true,
             primary: true,
             thinking,
         }
+    }
+
+    /// 内置提供商的地址来自应用内置的表，配置里存了别的也不看。
+    #[test]
+    fn builtin_model_uses_the_builtin_endpoint() {
+        let mut m = model(Thinking::Auto);
+        m.provider = Some("zhipu-coding".into());
+        assert_eq!(m.endpoint(), "https://open.bigmodel.cn/api/coding/paas/v4");
+        m.provider = None;
+        assert_eq!(m.endpoint(), "https://open.bigmodel.cn/api/paas/v4");
+    }
+
+    /// 认得出的错误要告诉用户去哪里修；原文照留，认不出的原样返回。
+    #[test]
+    fn explains_known_errors() {
+        let mut m = model(Thinking::Auto);
+        m.provider = Some("zhipu".into());
+        let text = explain(&m, StatusCode::TOO_MANY_REQUESTS, r#"{"error":{"code":"1113"}}"#);
+        assert!(text.starts_with("429 Too Many Requests："), "{text}");
+        assert!(text.contains("智谱 GLM（Coding 套餐）"), "{text}");
+        // 同样是 1113，别的提供商不给这条提示
+        m.provider = Some("deepseek".into());
+        assert!(!explain(&m, StatusCode::TOO_MANY_REQUESTS, "1113").contains("套餐"));
+        let text = explain(&model(Thinking::Auto), StatusCode::UNAUTHORIZED, "bad key");
+        assert_eq!(text, "401 Unauthorized：bad key\n提示：到设置里检查这个模型的 API Key。");
+        let text = explain(&model(Thinking::Auto), StatusCode::BAD_GATEWAY, "x");
+        assert_eq!(text, "502 Bad Gateway：x");
+    }
+
+    /// 打真实接口，要联网和一把 GLM Coding Plan 的 key 才跑：
+    /// `GLEAN_LIVE_ZHIPU_KEY=… cargo test -p glean-core --lib -- --ignored live_provider --nocapture`
+    /// 证明两件事：配置里不存地址、按提供商 id 解析，对真实服务是通的；
+    /// 套餐 key 打标准提供商会报 1113，并且带上「换套餐预设」的提示。
+    #[tokio::test]
+    #[ignore]
+    async fn live_builtin_provider_streams_and_hints() {
+        let Ok(key) = std::env::var("GLEAN_LIVE_ZHIPU_KEY") else {
+            return;
+        };
+        let client = reqwest::Client::new();
+        let live = |provider: &str| ModelConfig {
+            provider: Some(provider.into()),
+            endpoint: String::new(),
+            api_key: key.clone(),
+            model: "glm-5.3-flash".into(),
+            ..model(Thinking::Low)
+        };
+
+        let mut text = String::new();
+        let mut done = false;
+        stream_chat(
+            &client,
+            &live("zhipu-coding"),
+            "你是翻译引擎，只输出译文。",
+            "The quick brown fox jumps over the lazy dog.",
+            false,
+            |ev| match ev {
+                StreamEvent::Delta(d) => text.push_str(&d),
+                StreamEvent::Done => done = true,
+                StreamEvent::Error(e) => panic!("套餐提供商请求失败：{e}"),
+            },
+        )
+        .await;
+        assert!(done, "流没有正常结束");
+        assert!(text.contains("狐狸"), "译文不对：{text}");
+        println!("套餐提供商：{text}");
+
+        let mut error = String::new();
+        stream_chat(&client, &live("zhipu"), "s", "hi", false, |ev| {
+            if let StreamEvent::Error(e) = ev {
+                error = e;
+            }
+        })
+        .await;
+        assert!(error.contains("1113"), "标准提供商应该报 1113：{error}");
+        assert!(error.contains("智谱 GLM（Coding 套餐）"), "1113 要带提示：{error}");
+        println!("标准提供商：{error}");
     }
 
     #[test]

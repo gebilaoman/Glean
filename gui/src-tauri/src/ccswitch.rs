@@ -4,9 +4,9 @@
 //! `settings_config` 是一段 Claude Code 风格的 JSON：
 //! `{"env": {"ANTHROPIC_BASE_URL": ..., "ANTHROPIC_AUTH_TOKEN": ..., "ANTHROPIC_MODEL": ...}}`。
 //!
-//! 那是 **Anthropic 协议**的地址，Glean 走的是 OpenAI 协议，所以要换端点；
-//! 好在同一把 key 在两边通用。端点换算是启发式的（见 `to_openai_endpoint`），
-//! 导入后请在设置页里核对一眼再保存。
+//! 那是 **Anthropic 协议**的地址，Glean 走的是 OpenAI 协议，所以要换算；
+//! 好在同一把 key 在两边通用。换算是启发式的（见 `classify_base`）：认得出内置提供商的
+//! 只记提供商的 id，地址由应用维护；别的算自定义，地址给用户核对。
 
 use glean_core::ModelConfig;
 use serde_json::Value;
@@ -26,23 +26,28 @@ fn open_db() -> Result<rusqlite::Connection, String> {
     .map_err(|e| format!("打开 cc-switch 配置库失败：{e}"))
 }
 
-/// Anthropic 协议端点 → OpenAI 兼容端点。
+/// Anthropic 协议端点 → （内置提供商的 id，自定义时才有的 OpenAI 兼容端点）。
 ///
 /// 各家的 OpenAI 端点路径不统一，这里只覆盖常见几家，其余按「去掉 /anthropic 后缀、
-/// 补上 /v1」处理。拿不准的让用户在设置页里改。
-fn to_openai_endpoint(base: &str) -> String {
+/// 补上 /v1」处理。换算出来的地址正好是某个内置提供商的，就归到它名下：地址归应用
+/// 维护，不写进配置，以后应用改了地址也跟得上。别的算自定义，让用户在设置页里核对。
+fn classify_base(base: &str) -> (Option<&'static str>, String) {
     let base = base.trim().trim_end_matches('/');
     if base.contains("open.bigmodel.cn") {
         // 智谱：cc-switch 里存的 /api/anthropic 是套餐端点（Claude Code 扣 GLM Coding Plan
-        // 额度），OpenAI 协议的对应地址是 /api/coding/paas/v4。别换到标准端点 /api/paas/v4：
-        // 那边只扣账户余额/普通资源包，套餐 key 打过去会 429 + code 1113（余额不足或无可用资源包）。
-        return "https://open.bigmodel.cn/api/coding/paas/v4".to_string();
+        // 额度），对应的 OpenAI 协议提供商是 zhipu-coding。别用标准的 zhipu：那边只扣
+        // 账户余额/普通资源包，套餐 key 打过去会 429 + code 1113（余额不足或无可用资源包）。
+        return (Some("zhipu-coding"), String::new());
     }
     let stripped = base.strip_suffix("/anthropic").unwrap_or(base);
-    if stripped.ends_with("/v1") {
+    let endpoint = if stripped.ends_with("/v1") {
         stripped.to_string()
     } else {
         format!("{stripped}/v1")
+    };
+    match glean_core::provider_for_endpoint(&endpoint) {
+        Some(p) => (Some(p.id), String::new()),
+        None => (None, endpoint),
     }
 }
 
@@ -106,11 +111,14 @@ pub fn import_cc_switch() -> Result<Vec<ModelConfig>, String> {
                 .unwrap_or(""),
         );
 
+        let (provider, endpoint) = classify_base(base);
+
         out.push(ModelConfig {
             // 带上前缀，避免和手工加的模型撞 id。
             id: format!("cc-{}", id.chars().take(8).collect::<String>()),
             name,
-            endpoint: to_openai_endpoint(base),
+            endpoint,
+            provider: provider.map(str::to_string),
             model,
             api_key: token,
             enabled: false,
@@ -128,27 +136,36 @@ pub fn import_cc_switch() -> Result<Vec<ModelConfig>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{strip_variant, to_openai_endpoint};
+    use super::{classify_base, strip_variant};
 
     #[test]
     fn maps_known_and_generic_endpoints() {
+        // 智谱归到套餐提供商：地址由应用维护，配置里不存
         assert_eq!(
-            to_openai_endpoint("https://open.bigmodel.cn/api/anthropic"),
-            "https://open.bigmodel.cn/api/coding/paas/v4"
+            classify_base("https://open.bigmodel.cn/api/anthropic"),
+            (Some("zhipu-coding"), String::new())
+        );
+        // 换算出来的地址正好是内置提供商的，也归到它名下
+        assert_eq!(
+            classify_base("https://api.deepseek.com/anthropic"),
+            (Some("deepseek"), String::new())
         );
         assert_eq!(
-            to_openai_endpoint("https://api.deepseek.com/anthropic"),
-            "https://api.deepseek.com/v1"
+            classify_base("http://localhost:8080/v1/"),
+            (Some("llamacpp"), String::new())
         );
-        // 已经是 OpenAI 端点的原样保留
         assert_eq!(
-            to_openai_endpoint("http://localhost:8080/v1/"),
-            "http://localhost:8080/v1"
+            classify_base("http://localhost:11434"),
+            (Some("ollama"), String::new())
         );
-        // 光秃秃的地址补 /v1
+        // 别的是自定义：地址归用户。已经是 OpenAI 端点的原样保留，光秃秃的地址补 /v1
         assert_eq!(
-            to_openai_endpoint("http://localhost:11434"),
-            "http://localhost:11434/v1"
+            classify_base("https://my.proxy.example/v1/"),
+            (None, "https://my.proxy.example/v1".to_string())
+        );
+        assert_eq!(
+            classify_base("https://my.proxy.example/anthropic"),
+            (None, "https://my.proxy.example/v1".to_string())
         );
     }
 

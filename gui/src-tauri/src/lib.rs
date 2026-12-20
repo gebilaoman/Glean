@@ -84,6 +84,7 @@ pub fn run() {
             actions::run_action,
             actions::retry_model,
             actions::fetch_models,
+            actions::list_providers,
             actions::speak_selection,
             actions::copy_selection,
             actions::list_voices,
@@ -108,6 +109,47 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    /// `api.ts` 里每个 `invoke<…>('命令名'` 的命令名。
+    fn commands_called_by_the_frontend() -> Vec<&'static str> {
+        let mut names = Vec::new();
+        let mut rest = include_str!("../../src/api.ts");
+        while let Some(i) = rest.find("invoke<") {
+            rest = &rest[i..];
+            let (_, after) = rest.split_once("('").expect("invoke<…>( 后面应该紧跟命令名");
+            let (name, _) = after.split_once('\'').expect("命令名应该用单引号包住");
+            names.push(name);
+            rest = after;
+        }
+        names
+    }
+
+    /// 前端调用的命令，上面的命令清单里都必须有。
+    ///
+    /// 界面测试用的是模拟后端，查不出「前端调了、这里忘了注册」的命令：漏注册时
+    /// 设置页会打不开，而单测和界面测试都还是绿的。这里逐个比对，把这类错误挡在测试里。
+    #[test]
+    fn every_command_the_frontend_calls_is_registered() {
+        let lib = include_str!("lib.rs");
+        let list = lib
+            .split("tauri::generate_handler![")
+            .nth(1)
+            .expect("lib.rs 里找不到命令清单")
+            .split_once("])")
+            .expect("命令清单没有结束")
+            .0;
+        let called = commands_called_by_the_frontend();
+        assert!(called.len() >= 20, "从 api.ts 只解析出 {} 个命令，解析可能坏了", called.len());
+        for name in &called {
+            assert!(
+                list.contains(&format!("::{name},")),
+                "前端调用了 {name}，但 lib.rs 的命令清单里没有它"
+            );
+        }
+    }
 }
 
 fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
