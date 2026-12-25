@@ -1714,7 +1714,7 @@ dependencies = [
 
 [[package]]
 name = "glean-gui"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "accessibility-ng",
  "active-win-pos-rs",
@@ -1727,6 +1727,7 @@ dependencies = [
  "glean-core",
  "parking_lot",
  "reqwest 0.12.28",
+ "reqwest 0.13.5",
  "rusqlite",
  "serde",
  "serde_json",

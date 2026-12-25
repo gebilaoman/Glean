@@ -152,6 +152,12 @@ pub struct AppConfig {
     /// 默认收藏文档(收藏选择器置顶的那个;文档可随时新建)。
     #[serde(default = "default_attune_doc")]
     pub attune_doc: String,
+    /// 是否走 `proxy_url`。关掉时地址保留，行为是 reqwest 默认（环境变量、系统代理）。
+    #[serde(default)]
+    pub proxy_enabled: bool,
+    /// 代理地址，存用户填的原文；使用时一律走 `AppConfig::proxy()`。
+    #[serde(default)]
+    pub proxy_url: String,
     /// 动作清单的迁移版本号。新增动作时 +1，`migrate()` 把新动作补进老配置的
     /// `actions`（只补一次；之后用户在设置页关掉它也不会被再补回来）。
     #[serde(default)]
@@ -227,6 +233,8 @@ impl Default for AppConfig {
             attune_vault: String::new(),
             attune_folder: default_attune_folder(),
             attune_doc: default_attune_doc(),
+            proxy_enabled: false,
+            proxy_url: String::new(),
             actions_rev: ACTIONS_REV,
         }
     }
@@ -279,6 +287,14 @@ impl AppConfig {
             }
         }
         changed
+    }
+
+    /// 实际使用的代理地址。没开返回 `Ok(None)`；开了但地址不对返回给用户看的原因。
+    pub fn proxy(&self) -> Result<Option<String>, String> {
+        if !self.proxy_enabled {
+            return Ok(None);
+        }
+        crate::proxy::normalize(&self.proxy_url).map(Some)
     }
 
     /// 参与对比的模型，按配置顺序返回——顺序即优先级，
@@ -387,6 +403,19 @@ mod tests {
 
     /// 内置翻译是这个版本才加的字段。老配置里没有它，必须缺省为两项都开，
     /// 而不是解析失败（失败会让 load() 整份回落默认配置）。
+    /// 老配置没有代理字段：默认不开。关着时不管地址对不对。
+    #[test]
+    fn proxy_is_off_unless_enabled() {
+        let mut cfg: AppConfig = serde_json::from_str(r#"{"models":[]}"#).unwrap();
+        assert_eq!(cfg.proxy(), Ok(None));
+        cfg.proxy_url = "写错了".into();
+        assert_eq!(cfg.proxy(), Ok(None));
+        cfg.proxy_enabled = true;
+        assert!(cfg.proxy().is_err());
+        cfg.proxy_url = "127.0.0.1:7890".into();
+        assert_eq!(cfg.proxy(), Ok(Some("http://127.0.0.1:7890".into())));
+    }
+
     #[test]
     fn old_config_gets_both_builtin_translators() {
         let raw = r#"{"models": [], "actions": ["translate"]}"#;

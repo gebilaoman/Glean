@@ -62,8 +62,20 @@ export interface AppConfig {
   attune_folder: string;
   /** 默认收藏文档（选择器置顶的那个）。 */
   attune_doc: string;
+  /** 是否走 proxy_url。关掉时地址保留。 */
+  proxy_enabled: boolean;
+  /** 代理地址，如 127.0.0.1:7890（没写协议按 HTTP 算）。 */
+  proxy_url: string;
   /** 动作清单迁移版本号（后端维护，前端原样回传）。 */
   actions_rev?: number;
+}
+
+/** 「测试代理」里一个翻译引擎的结果。 */
+export interface ProxyCheck {
+  name: string;
+  ok: boolean;
+  /** 失败原因；成功时是空串。 */
+  message: string;
 }
 
 /** 系统里装的一个朗读音色。 */
@@ -140,12 +152,18 @@ export const api = {
   openSettings: () => invoke<void>('open_settings'),
   getConfig: () => invoke<AppConfig>('get_config'),
   saveConfig: (config: AppConfig) => invoke<void>('save_config', { config }),
+  /** 已保存、正在用的代理地址；没开是 null。 */
+  getProxy: () => invoke<string | null>('get_proxy'),
+  /** 用表单里还没保存的代理地址试一次；连不上代理时 reject。 */
+  testProxy: (url: string) => invoke<ProxyCheck[]>('test_proxy', { url }),
   accessibilityTrusted: () => invoke<boolean>('accessibility_trusted'),
   openAccessibilitySettings: () => invoke<void>('open_accessibility_settings'),
   openConfigDir: () => invoke<void>('open_config_dir'),
   /** 读 cc-switch 的配置库，返回可导入的模型候选（未启用，由用户挑）。 */
   importCcSwitch: () => invoke<ModelConfig[]>('import_cc_switch'),
   getAppVersion: () => invoke<string>('get_app_version'),
+  /** 重启应用（更新装好后用）。 */
+  restartApp: () => invoke<void>('restart_app'),
   getSystemInfo: () => invoke<SystemInfo>('get_system_info'),
 };
 

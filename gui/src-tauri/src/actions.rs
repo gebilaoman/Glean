@@ -11,6 +11,7 @@ use glean_core::{
     config::{TRANSLATORS, system_prompt},
     lang_code,
     providers::PROVIDERS,
+    proxy,
     resolve_endpoint, stream_chat,
 };
 use serde::Serialize;
@@ -18,7 +19,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use crate::config;
 use crate::panel;
 use crate::state::SpeechTick;
-use crate::state::AppState;
+use crate::state::{AppState, Clients};
 
 /// 给前端的模型简介，用来预先把结果区的列排好。
 #[derive(Debug, Clone, Serialize)]
@@ -167,7 +168,7 @@ pub async fn run_action(
         let system = system_prompt(action, &target_lang);
         spawn_model_stream(
             &app,
-            &state.http,
+            &state.http(),
             first.clone(),
             system,
             text.clone(),
@@ -260,7 +261,7 @@ async fn run_translator(
     text: &str,
     mut sink: impl FnMut(&'static str, String),
 ) {
-    let result = t.translate(&state.mt_http, text, target).await;
+    let result = t.translate(&state.mt_http(), text, target).await;
     {
         let mut down = state.mt_down.lock();
         match &result {
@@ -324,7 +325,7 @@ pub async fn retry_model(
         (model, cfg.target_lang.clone())
     };
     let system = system_prompt(action, &target_lang);
-    spawn_model_stream(&app, &state.http, model, system, text, request_id, retry);
+    spawn_model_stream(&app, &state.http(), model, system, text, request_id, retry);
     Ok(())
 }
 
@@ -340,7 +341,7 @@ pub async fn fetch_models(
 ) -> Result<Vec<String>, String> {
     let base = resolve_endpoint(provider.as_deref(), &endpoint);
     let url = format!("{}/models", base.trim_end_matches('/'));
-    let mut req = state.http.get(&url);
+    let mut req = state.http().get(&url);
     if !api_key.trim().is_empty() {
         req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
     }
@@ -583,7 +584,18 @@ pub fn save_config(
     state: State<'_, AppState>,
     config: glean_core::AppConfig,
 ) -> Result<(), String> {
+    // 先建好新 client 再落盘：代理地址不对时整个保存失败，不留半套状态
+    let new_proxy = config.proxy()?;
+    // 旧配置可能是坏的（Err），那也算有变化
+    let clients = if state.config.read().proxy().as_ref() != Ok(&new_proxy) {
+        Some(Clients::new(new_proxy.as_deref())?)
+    } else {
+        None
+    };
     crate::config::save(&config)?;
+    if let Some(clients) = clients {
+        state.replace_clients(clients);
+    }
     // 让原生窗口外观（红绿灯、滚动条）跟随主题；auto 时交还给系统。
     let native = match config.theme.as_str() {
         "light" => Some(tauri::Theme::Light),
@@ -597,6 +609,43 @@ pub fn save_config(
     // 悬浮工具栏要按新配置重排按钮（动作开关），广播一下。
     let _ = app.emit("config-updated", ());
     Ok(())
+}
+
+/// 已保存、正在用的代理地址；没开返回 None。检查更新走前端插件，要由前端传给它。
+#[tauri::command]
+pub fn get_proxy(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    state.config.read().proxy()
+}
+
+/// 「测试」按钮里一个引擎的结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct ProxyCheck {
+    pub name: &'static str,
+    pub ok: bool,
+    /// 失败原因；成功时是空串。
+    pub message: String,
+}
+
+/// 用表单里还没保存的代理地址试一次：先连代理的端口，再让两个内置引擎各翻译一次。
+/// 不动正在用的 client，也不动冷却状态。
+#[tauri::command]
+pub async fn test_proxy(url: String) -> Result<Vec<ProxyCheck>, String> {
+    let url = proxy::normalize(&url)?;
+    proxy::reach(&url).await?;
+    let client = Clients::new(Some(&url))?.mt_http;
+    let target = lang_code("中文").expect("别名表里有中文");
+    let checks = TRANSLATORS.iter().map(|t| {
+        let client = &client;
+        async move {
+            let result = t.translate(client, "hello", target).await;
+            ProxyCheck {
+                name: t.name(),
+                ok: result.is_ok(),
+                message: result.err().map(|e| e.message).unwrap_or_default(),
+            }
+        }
+    });
+    Ok(futures::future::join_all(checks).await)
 }
 
 /// macOS 辅助功能（Accessibility）是否已授权。没授权的话鼠标钩子和 AX 取词都不工作。
@@ -1128,7 +1177,7 @@ mod tests {
         nothing_to_run, parse_voices, run_translator, sanitize_file_name, sanitize_folder_name,
         split_sentences_en, vault_from_attune_config, LlmEvent,
     };
-    use crate::state::AppState;
+    use crate::state::{AppState, Clients};
     use glean_core::{ActionKind, AppConfig, ModelConfig, Translator, lang_code};
     use std::time::Duration;
 
@@ -1160,9 +1209,9 @@ mod tests {
     /// 连不上：发一个 `error`，原因是给用户看的话；这个引擎进入冷却，别的不受影响。
     #[tokio::test]
     async fn builtin_translation_failure_cools_the_engine_down() {
-        let mut state = AppState::new(AppConfig::default());
+        let state = AppState::new(AppConfig::default());
         // 1 毫秒的总超时：请求必然失败，不依赖网络
-        state.mt_http = reqwest::Client::builder()
+        state.clients.write().mt_http = reqwest::Client::builder()
             .timeout(Duration::from_millis(1))
             .build()
             .unwrap();
@@ -1180,6 +1229,36 @@ mod tests {
         assert!(events[0].1.starts_with("连不上谷歌翻译"), "{}", events[0].1);
         assert!(state.mt_down.lock().is_down(Translator::Google));
         assert!(!state.mt_down.lock().is_down(Translator::Microsoft));
+    }
+
+    /// 改代理后换上新 client，旧网络下的冷却清掉，谷歌列马上恢复自动请求。
+    #[test]
+    fn replacing_clients_clears_the_cooldown() {
+        let state = AppState::new(AppConfig::default());
+        state.mt_down.lock().mark_down(Translator::Google, Duration::from_secs(600));
+        state.replace_clients(Clients::new(Some("http://127.0.0.1:7890")).unwrap());
+        assert!(!state.mt_down.lock().is_down(Translator::Google));
+    }
+
+    /// 手改坏的代理地址不能让应用起不来。
+    #[test]
+    fn starts_even_if_the_saved_proxy_is_broken() {
+        AppState::new(AppConfig {
+            proxy_enabled: true,
+            proxy_url: "写错了".into(),
+            ..Default::default()
+        });
+    }
+
+    /// 走真实代理，手动跑：
+    /// `GLEAN_LIVE_PROXY=127.0.0.1:7890 cargo test -p glean-gui --lib -- --ignored live_proxy --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_proxy_check() {
+        let url = std::env::var("GLEAN_LIVE_PROXY").expect("要设 GLEAN_LIVE_PROXY");
+        for c in super::test_proxy(url).await.unwrap() {
+            println!("{}: ok={} {}", c.name, c.ok, c.message);
+        }
     }
 
     /// 打真实接口，要联网才跑：

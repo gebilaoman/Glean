@@ -99,6 +99,8 @@ pub fn run() {
             actions::open_settings,
             actions::get_config,
             actions::save_config,
+            actions::get_proxy,
+            actions::test_proxy,
             actions::accessibility_trusted,
             actions::open_accessibility_settings,
             actions::open_config_dir,
@@ -106,6 +108,7 @@ pub fn run() {
             diag::get_logs,
             update::get_app_version,
             update::get_system_info,
+            update::restart_app,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

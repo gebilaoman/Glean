@@ -8,7 +8,7 @@
 //! （`/translate/auth` 取 JWT）在 2026 年就已经失效。所以调用细节全部收在
 //! 这个文件里；端点变了要同步改单测里的响应样例。
 //!
-//! 谷歌在中国大陆直连不通，要走 TUN 模式或系统代理。`Cooldown` 记住联网失败的
+//! 谷歌在中国大陆直连不通，要走代理（设置里填的、TUN 模式或系统代理）。`Cooldown` 记住联网失败的
 //! 引擎，让 `run_action` 在冷却期内不自动请求它，省得每次都等到超时。
 
 use std::collections::HashMap;
@@ -191,8 +191,8 @@ impl Translator {
     fn unreachable(self, e: &reqwest::Error) -> MtError {
         let why = if e.is_timeout() { "连接超时" } else { "网络错误" };
         let hint = match self {
-            Translator::Google => "谷歌在中国大陆需要代理（TUN 模式或系统代理）。",
-            Translator::Microsoft => "请检查网络连接。",
+            Translator::Google => "谷歌在中国大陆需要代理，可以在设置的「网络代理」里填。已经填了就检查代理工具，或换个节点。",
+            Translator::Microsoft => "请检查网络连接。开了网络代理的话，确认代理工具在运行。",
         };
         MtError {
             message: format!("连不上{}（{why}）。{hint}", self.name()),

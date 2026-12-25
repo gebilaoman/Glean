@@ -12,6 +12,7 @@ import {
   type AppConfig,
   type ModelConfig,
   type ProviderInfo,
+  type ProxyCheck,
   type SystemInfo,
   type Thinking,
   type Translator,
@@ -110,6 +111,13 @@ export function Settings() {
   /** Attune 库目录解析结果（随表单值实时刷新） */
   const [vaultStatus, setVaultStatus] = useState<{ path: string; source: string } | null>(null);
   const [vaultErr, setVaultErr] = useState('');
+  /** 更新：进行中；装好的新版本号（非空 = 等重启） */
+  const [updating, setUpdating] = useState(false);
+  const [installed, setInstalled] = useState('');
+  /** 「测试代理」：进行中、各引擎的结果、连不上代理的原因 */
+  const [proxyTesting, setProxyTesting] = useState(false);
+  const [proxyChecks, setProxyChecks] = useState<ProxyCheck[]>([]);
+  const [proxyErr, setProxyErr] = useState('');
 
   /** 解析「按这个值保存后会用哪个目录」；candidate 空串 = 自动发现。 */
   const refreshVault = (candidate: string) => {
@@ -237,10 +245,32 @@ export function Settings() {
     try {
       await api.saveConfig(config);
       setStatus('已保存');
+      window.setTimeout(() => setStatus(''), 1800);
     } catch (e) {
-      setStatus(String(e));
+      // 没保存成功的原因要留够时间看
+      setStatus(`没有保存：${e}`);
+      window.setTimeout(() => setStatus(''), 6000);
     }
-    window.setTimeout(() => setStatus(''), 1800);
+  };
+
+  /** 地址变了，上一次的测试结果就不作数了。 */
+  const patchProxyUrl = (proxy_url: string) => {
+    patch({ proxy_url });
+    setProxyChecks([]);
+    setProxyErr('');
+  };
+
+  const testProxy = async () => {
+    setProxyTesting(true);
+    setProxyChecks([]);
+    setProxyErr('');
+    try {
+      setProxyChecks(await api.testProxy(config.proxy_url));
+    } catch (e) {
+      setProxyErr(String(e));
+    } finally {
+      setProxyTesting(false);
+    }
   };
 
   const importFromCcSwitch = async () => {
@@ -293,19 +323,24 @@ export function Settings() {
   };
 
   const checkUpdate = async () => {
+    setUpdating(true);
     setStatus('检查更新中…');
     try {
       const { check } = await import('@tauri-apps/plugin-updater');
-      const update = await check({ timeout: 30000 });
+      const proxy = (await api.getProxy()) ?? undefined;
+      const update = await check({ timeout: 30000, proxy });
       if (!update) {
         setStatus('已是最新版本');
         return;
       }
       setStatus(`发现新版本 ${update.version}，下载中…`);
       await update.downloadAndInstall();
-      setStatus('已安装，重启后生效');
+      setInstalled(update.version);
+      setStatus('');
     } catch (e) {
       setStatus(`检查更新失败：${e}`);
+    } finally {
+      setUpdating(false);
     }
   };
 
@@ -396,8 +431,48 @@ export function Settings() {
           ))}
         </div>
         <p className="hint">
-          谷歌在中国大陆需要代理（TUN 模式或系统代理）。连不上时，谷歌列要点一下才会发送。
+          谷歌在中国大陆需要代理，可以在下面的「网络代理」里填。连不上时，谷歌列要点一下才会发送。
         </p>
+      </section>
+
+      <section className="card">
+        <h2>网络代理</h2>
+        <p className="hint">
+          填代理工具的本地地址，保存后立即生效。翻译、模型和检查更新都走代理；本机和局域网地址直连。
+          代理工具退出后，国内的模型也会连不上，这时关掉开关。
+        </p>
+        <label className="row check">
+          <input
+            type="checkbox"
+            checked={config.proxy_enabled}
+            onChange={(e) => patch({ proxy_enabled: e.target.checked })}
+          />
+          <span>使用代理</span>
+        </label>
+        <div className="row">
+          <span>代理地址</span>
+          <input
+            aria-label="代理地址"
+            value={config.proxy_url}
+            disabled={proxyTesting}
+            onChange={(e) => patchProxyUrl(e.target.value)}
+            // 中文输入法容易打出全角符号。离开输入框再改，不打断输入法组字。
+            onBlur={(e) => {
+              const fixed = e.target.value.trim().replace(/[。．]/g, '.').replace(/：/g, ':');
+              if (fixed !== config.proxy_url) patchProxyUrl(fixed);
+            }}
+            placeholder="127.0.0.1:7890 或 socks5://127.0.0.1:7890"
+          />
+          <button disabled={proxyTesting || !config.proxy_url.trim()} onClick={testProxy}>
+            {proxyTesting ? '测试中…' : '测试'}
+          </button>
+        </div>
+        {proxyErr && <p className="hint err">{proxyErr}</p>}
+        {proxyChecks.map((c) => (
+          <p key={c.name} className={`hint ${c.ok ? 'ok' : 'err'}`}>
+            {c.ok ? `${c.name}：可用` : c.message}
+          </p>
+        ))}
       </section>
 
       <section className="card">
@@ -738,8 +813,21 @@ export function Settings() {
           Glean {version}
           {sys && ` · ${sys.build_type} · ${sys.os_version} · ${sys.arch}`}
         </p>
+        {installed && (
+          <p className="hint ok">
+            新版本 {installed} 已安装，重启后生效。没保存的设置会丢失；重启后可能要重新授权辅助功能。
+          </p>
+        )}
         <div className="btn-row">
-          <button onClick={checkUpdate}>检查更新</button>
+          {installed ? (
+            <button className="primary" onClick={() => api.restartApp()}>
+              立即重启
+            </button>
+          ) : (
+            <button disabled={updating} onClick={checkUpdate}>
+              检查更新
+            </button>
+          )}
           <button onClick={() => api.openConfigDir()}>打开配置目录</button>
         </div>
       </section>

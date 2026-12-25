@@ -102,7 +102,12 @@ pub async fn stream_chat<F>(
     let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => {
-            on_event(StreamEvent::Error(format!("请求失败：{e}")));
+            let hint = if e.is_connect() {
+                "。开了网络代理的话，确认代理工具在运行。"
+            } else {
+                ""
+            };
+            on_event(StreamEvent::Error(format!("请求失败：{e}{hint}")));
             return;
         }
     };

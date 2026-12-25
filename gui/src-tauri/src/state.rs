@@ -2,22 +2,48 @@
 //! 不再依赖实时选区，这样点工具栏导致选区失焦也不影响。
 
 use std::process::Child;
+use std::time::Duration;
 
-use glean_core::{AppConfig, Cooldown};
+use glean_core::{AppConfig, Cooldown, proxy};
 use parking_lot::{Mutex, RwLock};
 
 use crate::panel::PanelGeometry;
+
+/// 应用用的两个 HTTP client。代理只能建在 client 上，所以改代理要整组换掉。
+pub struct Clients {
+    /// 模型用。复用连接，避免每次动作都重新握手。
+    pub http: reqwest::Client,
+    /// 内置翻译专用的 client：连接超时比 `http` 短得多。
+    /// 谷歌在不通的网络下会一直连不上，等 180 秒会把那一列拖死。
+    pub mt_http: reqwest::Client,
+}
+
+impl Clients {
+    /// `proxy` 是 `AppConfig::proxy()` 的结果。
+    pub fn new(proxy: Option<&str>) -> Result<Self, String> {
+        let build = |b: reqwest::ClientBuilder| {
+            proxy::apply(b, proxy)?
+                .build()
+                .map_err(|e| format!("构建 HTTP client 失败：{e}"))
+        };
+        Ok(Self {
+            http: build(reqwest::Client::builder().timeout(Duration::from_secs(180)))?,
+            mt_http: build(
+                reqwest::Client::builder()
+                    .connect_timeout(Duration::from_secs(4))
+                    .timeout(Duration::from_secs(20)),
+            )?,
+        })
+    }
+}
 
 pub struct AppState {
     pub config: RwLock<AppConfig>,
     /// 最近一次成功取到的划词文本。
     selection: Mutex<String>,
     pub geometry: PanelGeometry,
-    /// 复用连接，避免每次动作都重新握手。
-    pub http: reqwest::Client,
-    /// 内置翻译专用的 client：连接超时比 `http` 短得多。
-    /// 谷歌在不通的网络下会一直连不上，等 180 秒会把那一列拖死。
-    pub mt_http: reqwest::Client,
+    /// 保存配置时可能整组换掉，用 `http()` / `mt_http()` 取当前的。
+    pub clients: RwLock<Clients>,
     /// 内置翻译里正在冷却的引擎（上次联网失败的那个）。
     pub mt_down: Mutex<Cooldown>,
     /// 正在进行的朗读（`say` 子进程）。None = 没在念。
@@ -43,22 +69,38 @@ pub enum SpeechTick {
 
 impl AppState {
     pub fn new(config: AppConfig) -> Self {
+        // 配置文件可能被手改坏：代理用不了也要能启动，用户才能进设置页改
+        let clients = config
+            .proxy()
+            .and_then(|p| Clients::new(p.as_deref()))
+            .unwrap_or_else(|e| {
+                crate::diag::log(format!("代理配置无效，本次不用代理：{e}"));
+                Clients::new(None).expect("构建 HTTP client 失败")
+            });
         Self {
             config: RwLock::new(config),
             selection: Mutex::new(String::new()),
             geometry: PanelGeometry::default(),
-            http: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(180))
-                .build()
-                .expect("构建 HTTP client 失败"),
-            mt_http: reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(4))
-                .timeout(std::time::Duration::from_secs(20))
-                .build()
-                .expect("构建 HTTP client 失败"),
+            clients: RwLock::new(clients),
             mt_down: Mutex::new(Cooldown::default()),
             speech: Mutex::new(Speech::default()),
         }
+    }
+
+    /// 模型用的 client。克隆很便宜（内部是 Arc），也不会把锁带过 await。
+    pub fn http(&self) -> reqwest::Client {
+        self.clients.read().http.clone()
+    }
+
+    /// 内置翻译用的 client。
+    pub fn mt_http(&self) -> reqwest::Client {
+        self.clients.read().mt_http.clone()
+    }
+
+    /// 换上按新代理建好的 client。旧网络下记的冷却不再作数。
+    pub fn replace_clients(&self, clients: Clients) {
+        *self.clients.write() = clients;
+        *self.mt_down.lock() = Cooldown::default();
     }
 
     pub fn set_selection(&self, text: String) {

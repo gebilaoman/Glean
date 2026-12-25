@@ -1,6 +1,6 @@
 [package]
 name = "glean-gui"
-version = "0.1.13"
+version = "0.1.14"
 edition = "2024"
 
 [lib]
@@ -22,6 +22,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 reqwest = { workspace = true }
+# 代码里不直接用：只为给 tauri-plugin-updater 依赖的 reqwest 0.13 打开 socks，
+# 否则填了 socks5 代理时检查更新会失败。updater 换 reqwest 大版本时这里要跟着改。
+reqwest-updater = { package = "reqwest", version = "0.13", default-features = false, features = ["socks"] }
 futures = { workspace = true }
 dirs = "6"
 parking_lot = "0.12"
